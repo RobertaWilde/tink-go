@@ -27,3 +27,17 @@ import (
 type KeysetDeriver interface {
 	DeriveKeyset(salt []byte) (*keyset.Handle, error)
 }
+
+// ContextualKeysetDeriver derives keysets in an explicitly identified domain.
+//
+// Unlike DeriveKeyset, the purpose, key type, version, and caller context are
+// all bound into the derivation input.
+type ContextualKeysetDeriver interface {
+	DeriveKeysetWithContext(ctx DerivationContext) (*keyset.Handle, error)
+}
+
+// Deriver supports both salt-only and context-aware keyset derivation.
+type Deriver interface {
+	KeysetDeriver
+	ContextualKeysetDeriver
+}

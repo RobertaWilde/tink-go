@@ -26,3 +26,12 @@ type KeyDeriver interface {
 	// DeriveKey derives a new key.
 	DeriveKey(salt []byte) (key.Key, error)
 }
+
+// ContextualKeyDeriver is a KeyDeriver that supports domain-separated
+// derivation contexts.
+type ContextualKeyDeriver interface {
+	KeyDeriver
+
+	// DeriveKeyWithContext derives a new key in the domain identified by ctx.
+	DeriveKeyWithContext(ctx DerivationContext) (key.Key, error)
+}

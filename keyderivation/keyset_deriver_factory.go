@@ -15,6 +15,7 @@
 package keyderivation
 
 import (
+	"crypto/sha256"
 	"fmt"
 
 	"github.com/tink-crypto/tink-go/v2/internal/factoryutil"
@@ -40,6 +41,22 @@ func (w *fullPrimitiveWrapper) DeriveKey(salt []byte) (key.Key, error) {
 	if err != nil {
 		return nil, err
 	}
+	return w.withIDRequirement(key)
+}
+
+func (w *fullPrimitiveWrapper) DeriveKeyWithContext(ctx keyderiver.DerivationContext) (key.Key, error) {
+	contextual, ok := w.rawPrimitive.(keyderiver.ContextualKeyDeriver)
+	if !ok {
+		return nil, fmt.Errorf("keyset_deriver_factory: primitive %T does not support contextual derivation", w.rawPrimitive)
+	}
+	key, err := contextual.DeriveKeyWithContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return w.withIDRequirement(key)
+}
+
+func (w *fullPrimitiveWrapper) withIDRequirement(key key.Key) (key.Key, error) {
 	keySerialization, err := protoserialization.SerializeKey(key)
 	if err != nil {
 		return nil, fmt.Errorf("cannot get proto key from entry: %v", err)
@@ -52,18 +69,18 @@ func (w *fullPrimitiveWrapper) DeriveKey(salt []byte) (key.Key, error) {
 	return protoserialization.ParseKey(newKeySerialization)
 }
 
-// New generates a new [keyderivation.KeysetDeriver] primitive with the
+// New generates a new [keyderivation.Deriver] primitive with the
 // global registry.
-func New(handle *keyset.Handle) (KeysetDeriver, error) {
+func New(handle *keyset.Handle) (Deriver, error) {
 	return NewWithConfig(handle, &registryconfig.RegistryConfig{})
 }
 
-// NewWithConfig generates a new [keyderivation.KeysetDeriver] primitive
+// NewWithConfig generates a new [keyderivation.Deriver] primitive
 // with the provided [keyset.PrimitivesConfig].
 //
 // NOTE: This is currently not usable in OSS because [keyset.PrimitivesConfig]
 // is not user-implementable.
-func NewWithConfig(handle *keyset.Handle, config keyset.PrimitivesConfig) (KeysetDeriver, error) {
+func NewWithConfig(handle *keyset.Handle, config keyset.PrimitivesConfig) (Deriver, error) {
 	if handle.Len() == 0 {
 		return nil, fmt.Errorf("keyset_deriver_factory: empty or nil keyset handle")
 	}
@@ -98,7 +115,11 @@ func NewWithConfig(handle *keyset.Handle, config keyset.PrimitivesConfig) (Keyse
 		})
 	}
 
-	return &wrappedKeysetDeriver{fullKeyDerivers: fullKeyDerivers, primaryKeyID: primaryKeyID}, nil
+	return &wrappedKeysetDeriver{
+		fullKeyDerivers: fullKeyDerivers,
+		primaryKeyID:    primaryKeyID,
+		contextTable:    NewDerivationTable(),
+	}, nil
 }
 
 type fullKeyDeriverWithKeyID struct {
@@ -114,14 +135,61 @@ func (w *fullKeyDeriverWithKeyID) DeriveKey(salt []byte) (key.Key, error) {
 type wrappedKeysetDeriver struct {
 	fullKeyDerivers []fullKeyDeriverWithKeyID
 	primaryKeyID    uint32
+	contextTable    *DerivationTable
 }
 
-var _ KeysetDeriver = (*wrappedKeysetDeriver)(nil)
+var _ Deriver = (*wrappedKeysetDeriver)(nil)
 
 func (w *wrappedKeysetDeriver) DeriveKeyset(salt []byte) (*keyset.Handle, error) {
+	return w.deriveKeyset(func(e *fullKeyDeriverWithKeyID) (key.Key, error) {
+		return e.DeriveKey(salt)
+	})
+}
+
+func (w *wrappedKeysetDeriver) DeriveKeysetWithContext(ctx DerivationContext) (*keyset.Handle, error) {
+	if w.contextTable != nil {
+		if cached, ok := w.contextTable.CheckBefore(ctx); ok {
+			handle, ok := cached.(*keyset.Handle)
+			if !ok {
+				return nil, fmt.Errorf("keyset_deriver_factory: cached derivation result has type %T, want *keyset.Handle", cached)
+			}
+			return handle, nil
+		}
+	}
+
+	handle, err := w.deriveKeyset(func(e *fullKeyDeriverWithKeyID) (key.Key, error) {
+		contextual, ok := e.fullKeyDeriver.(keyderiver.ContextualKeyDeriver)
+		if !ok {
+			return nil, fmt.Errorf("keyset_deriver_factory: primitive %T does not support contextual derivation", e.fullKeyDeriver)
+		}
+		return contextual.DeriveKeyWithContext(ctx)
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	if w.contextTable == nil {
+		return handle, nil
+	}
+	fingerprint, err := fingerprintKeyset(handle)
+	if err != nil {
+		return nil, err
+	}
+	stored, err := w.contextTable.CheckAfter(ctx, handle, fingerprint)
+	if err != nil {
+		return nil, fmt.Errorf("keyset_deriver_factory: %v", err)
+	}
+	storedHandle, ok := stored.(*keyset.Handle)
+	if !ok {
+		return nil, fmt.Errorf("keyset_deriver_factory: stored derivation result has type %T, want *keyset.Handle", stored)
+	}
+	return storedHandle, nil
+}
+
+func (w *wrappedKeysetDeriver) deriveKeyset(derive func(*fullKeyDeriverWithKeyID) (key.Key, error)) (*keyset.Handle, error) {
 	km := keyset.NewManager()
 	for _, e := range w.fullKeyDerivers {
-		derivedKey, err := e.DeriveKey(salt)
+		derivedKey, err := derive(&e)
 		if err != nil {
 			return nil, fmt.Errorf("keyset_deriver_factory: keyset derivation failed: %v", err)
 		}
@@ -135,4 +203,27 @@ func (w *wrappedKeysetDeriver) DeriveKeyset(salt []byte) (*keyset.Handle, error)
 		}
 	}
 	return km.Handle()
+}
+
+func fingerprintKeyset(handle *keyset.Handle) (DerivationFingerprint, error) {
+	digest := sha256.New()
+	for i := 0; i < handle.Len(); i++ {
+		entry, err := handle.Entry(i)
+		if err != nil {
+			return DerivationFingerprint{}, fmt.Errorf("keyset_deriver_factory: cannot read derived key: %v", err)
+		}
+		keySerialization, err := protoserialization.SerializeKey(entry.Key())
+		if err != nil {
+			return DerivationFingerprint{}, fmt.Errorf("keyset_deriver_factory: cannot serialize derived key: %v", err)
+		}
+		if _, err := digest.Write([]byte(keySerialization.KeyData().GetTypeUrl())); err != nil {
+			return DerivationFingerprint{}, fmt.Errorf("keyset_deriver_factory: cannot fingerprint derived key: %v", err)
+		}
+		if _, err := digest.Write(keySerialization.KeyData().GetValue()); err != nil {
+			return DerivationFingerprint{}, fmt.Errorf("keyset_deriver_factory: cannot fingerprint derived key: %v", err)
+		}
+	}
+	var fingerprint DerivationFingerprint
+	copy(fingerprint[:], digest.Sum(nil))
+	return fingerprint, nil
 }

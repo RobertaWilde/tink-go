@@ -1,0 +1,17 @@
+{
+  "root": "/home/dev/feedback/uid69598",
+  "B": "/home/dev/feedback/uid69598",
+  "sha": "c9c7cf0b2fbf49d9c46a803c7d0e9277d4100a1c",
+  "wslDistro": "Ubuntu-26.04",
+  "source": {
+    "owner": "tink-crypto",
+    "repo": "tink-go",
+    "sha": "c9c7cf0b2fbf49d9c46a803c7d0e9277d4100a1c"
+  },
+  "fork": {
+    "owner": "RobertaWilde",
+    "repo": "tink-go",
+    "cloneUrl": "https://github.com/RobertaWilde/tink-go.git"
+  },
+  "at": "2026-12-05T23:50:14.732Z"
+}
